@@ -16,6 +16,9 @@
 #include <unordered_map>
 #include <functional>
 #include <memory>
+#include <mutex>
+#include <optional>
+#include <ostream>
 #include <algorithm>
 #include <sstream>
 #include <cctype>
@@ -194,36 +197,65 @@ struct DefaultValue<std::string> {
 // ============================================================================
 // 类型擦除的值存储（基于 std::any，支持任意类型参数）
 // ============================================================================
+namespace detail {
+    template<typename T, typename = void>
+    struct IsStreamable : std::false_type {};
+
+    template<typename T>
+    struct IsStreamable<T, std::void_t<decltype(
+        std::declval<std::ostream&>() << std::declval<const T&>())>> : std::true_type {};
+
+    template<typename T>
+    inline constexpr bool is_streamable_v = IsStreamable<T>::value;
+} // namespace detail
+
 class ArgumentValue {
 private:
-    using StringifyFunc = std::string (*)(const std::any&);
+    using StringifyFunc = std::function<std::string(const std::any&)>;
+
+    struct Converter {
+        std::function<std::any(const std::string&)> convert;
+        StringifyFunc stringify;
+    };
 
     std::type_index type_;           // 声明/目标类型（延迟转换时 any 可能为空）
     std::any data_;                  // std::any 负责生命周期与深拷贝
-    StringifyFunc toString_ = nullptr;
+    StringifyFunc toString_;
     std::string rawString_;          // 延迟转换用的原始字符串
     bool isLazy_ = false;
+
+    // 默认字符串化：string 原样返回，可流输出的类型用 operator<<，
+    // 其余返回 "<type>"，这样不可流输出的自定义类型也不会编译失败
+    template<typename T>
+    static std::string defaultStringify(const T& value) {
+        if constexpr (std::is_same_v<T, std::string>) {
+            return value;
+        } else if constexpr (detail::is_streamable_v<T>) {
+            std::stringstream ss;
+            ss << value;
+            return ss.str();
+        } else {
+            return std::string("<") + typeid(T).name() + ">";
+        }
+    }
+
+    template<typename T>
+    static auto defaultStringifier() {
+        return [](const T& value) { return defaultStringify<T>(value); };
+    }
 
     // 把 any 中的值转成字符串；具体类型在构造期由模板捕获
     template<typename T>
     static std::string stringify(const std::any& data) {
         const T* p = std::any_cast<T>(&data);
-        if (!p) return "";
-        if constexpr (std::is_same_v<T, std::string>) {
-            return *p;
-        } else {
-            std::stringstream ss;
-            ss << *p;
-            return ss.str();
-        }
+        return p ? defaultStringify<T>(*p) : std::string();
     }
 
-    // 字符串 -> std::any；所有支持的目标类型都走这里
+    // 字符串 -> std::any；内建类型走这里
     template<typename T>
     static std::any convertFromString(const std::string& str) {
         if constexpr (std::is_same_v<T, std::string>) {
-            // 原样保留，避免 stringstream 按空白截断
-            return std::any(str);
+            return std::any(str);   // 原样保留，避免 stringstream 按空白截断
         } else if constexpr (std::is_same_v<T, bool>) {
             std::string lower = str;
             std::transform(lower.begin(), lower.end(), lower.begin(),
@@ -236,19 +268,17 @@ private:
         }
     }
 
-    struct Converter {
-        std::any (*convert)(const std::string&);
-        StringifyFunc stringify;
-    };
-
-    // 类型表项：把「解析」和「字符串化」打包成一对函数指针
+    // 类型表项：把「解析」和「字符串化」打包成一对可调用对象
     template<typename T>
     static std::pair<std::type_index, Converter> converterItem() {
-        return {std::type_index(typeid(T)), Converter{&convertFromString<T>, &stringify<T>}};
+        return {std::type_index(typeid(T)), Converter{
+            [](const std::string& s) -> std::any { return convertFromString<T>(s); },
+            [](const std::any& a) -> std::string { return stringify<T>(a); }
+        }};
     }
 
-    static const std::unordered_map<std::type_index, Converter>& converters() {
-        static const std::unordered_map<std::type_index, Converter> table = {
+    static std::unordered_map<std::type_index, Converter> builtinConverters() {
+        return {
             converterItem<int>(),
             converterItem<long>(),
             converterItem<long long>(),
@@ -262,7 +292,45 @@ private:
             converterItem<std::string>(),
             converterItem<bool>(),
         };
-        return table;
+    }
+
+    // 全局注册表：内建类型 + 用户通过 registerConverter 注册的类型
+    static std::unordered_map<std::type_index, Converter>& converterRegistry() {
+        static std::unordered_map<std::type_index, Converter> registry = builtinConverters();
+        return registry;
+    }
+
+    static std::mutex& converterMutex() {
+        static std::mutex mutex;
+        return mutex;
+    }
+
+    // 返回副本，避免调用用户回调时仍持有锁
+    static std::optional<Converter> findConverter(const std::type_index& type) {
+        std::lock_guard<std::mutex> lock(converterMutex());
+        auto& registry = converterRegistry();
+        auto it = registry.find(type);
+        if (it == registry.end()) return std::nullopt;
+        return it->second;
+    }
+
+    template<typename T, typename ParseFn, typename StringifyFn>
+    static void registerConverterImpl(ParseFn parse, StringifyFn stringify) {
+        using D = std::decay_t<T>;
+        static_assert(std::is_copy_constructible_v<D>,
+                      "Registered types must be copy-constructible (stored in std::any)");
+
+        Converter converter;
+        converter.convert = [parser = std::move(parse)](const std::string& s) -> std::any {
+            return std::any(static_cast<D>(parser(s)));
+        };
+        converter.stringify = [toStr = std::move(stringify)](const std::any& a) -> std::string {
+            const D* p = std::any_cast<D>(&a);
+            return p ? toStr(*p) : std::string();
+        };
+
+        std::lock_guard<std::mutex> lock(converterMutex());
+        converterRegistry()[std::type_index(typeid(D))] = std::move(converter);
     }
 
     void clear() {
@@ -274,7 +342,48 @@ private:
     }
 
 public:
-    // 默认构造（空值）
+    // ------------------------------------------------------------------------
+    // 自定义类型转换器注册
+    // ------------------------------------------------------------------------
+    // parse:     T(const std::string&)  —— 把命令行字符串解析成 T
+    // stringify: std::string(const T&) —— 可选，默认用 operator<<（不可流输出时为 "<type>"）
+    //
+    // 注册全局生效，应在任何 parse() 之前完成；可以覆盖内建类型。
+    // 注销内建类型会让该类型无法再从字符串解析，请谨慎使用。
+    template<typename T, typename ParseFn>
+    static void registerConverter(ParseFn parse) {
+        registerConverterImpl<T>(std::move(parse), defaultStringifier<std::decay_t<T>>());
+    }
+
+    template<typename T, typename ParseFn, typename StringifyFn>
+    static void registerConverter(ParseFn parse, StringifyFn stringify) {
+        registerConverterImpl<T>(std::move(parse), std::move(stringify));
+    }
+
+    template<typename T>
+    static bool unregisterConverter() {
+        std::lock_guard<std::mutex> lock(converterMutex());
+        return converterRegistry().erase(std::type_index(typeid(std::decay_t<T>))) != 0;
+    }
+
+    template<typename T>
+    static bool hasConverter() {
+        return findConverter(std::type_index(typeid(std::decay_t<T>))).has_value();
+    }
+
+    // 用已注册的 stringify（或 operator<<）把值转为字符串，供 defaultValue 使用
+    template<typename T>
+    static std::string toStringOf(const T& value) {
+        using D = std::decay_t<T>;
+        if (auto converter = findConverter(std::type_index(typeid(D)))) {
+            return converter->stringify(std::any(value));
+        }
+        return defaultStringify<T>(value);  // 用原始 T，兼容字符串字面量数组
+    }
+
+    // ------------------------------------------------------------------------
+    // 构造 / 拷贝 / 移动
+    // ------------------------------------------------------------------------
     ArgumentValue() : type_(typeid(void)) {}
 
     // 任意可拷贝、可流输出的类型，直接交给 std::any 保存
@@ -286,8 +395,14 @@ public:
     explicit ArgumentValue(const T& value)
         : type_(typeid(std::decay_t<T>))
         , data_(value)
-        , toString_(&stringify<std::decay_t<T>>)
-        , isLazy_(false) {}
+        , isLazy_(false) {
+        // 若该类型注册了自定义 stringify，toString()/dump() 也一并生效
+        if (auto converter = findConverter(type_)) {
+            toString_ = converter->stringify;
+        } else {
+            toString_ = &stringify<std::decay_t<T>>;
+        }
+    }
 
     // 字符串字面量 / char* 统一按 std::string 保存
     explicit ArgumentValue(const char* str) : ArgumentValue(std::string(str)) {}
@@ -319,7 +434,7 @@ public:
     ArgumentValue(ArgumentValue&& other) noexcept
         : type_(other.type_)
         , data_(std::move(other.data_))
-        , toString_(other.toString_)
+        , toString_(std::move(other.toString_))
         , rawString_(std::move(other.rawString_))
         , isLazy_(other.isLazy_) {
         other.clear();
@@ -329,7 +444,7 @@ public:
         if (this != &other) {
             data_ = std::move(other.data_);
             type_ = other.type_;
-            toString_ = other.toString_;
+            toString_ = std::move(other.toString_);
             rawString_ = std::move(other.rawString_);
             isLazy_ = other.isLazy_;
             other.clear();
@@ -342,13 +457,13 @@ public:
         // 已转换过的非 string 值，跳过
         if (data_.has_value() && type_ != std::type_index(typeid(std::string))) return;
 
-        auto it = converters().find(type_);
-        if (it == converters().end()) {
-            // 未知目标类型：保持延迟状态，访问时由 as<T>() 报类型错误
+        auto converter = findConverter(type_);
+        if (!converter) {
+            // 未注册该类型：保持延迟状态，访问时由 as<T>() 报类型错误
             return;
         }
-        data_ = it->second.convert(rawString_);   // std::any 自动释放旧值
-        toString_ = it->second.stringify;
+        data_ = converter->convert(rawString_);   // std::any 自动释放旧值
+        toString_ = converter->stringify;
         isLazy_ = false;
     }
 
@@ -387,6 +502,28 @@ public:
         }
     }
 };
+
+// ============================================================================
+// 自定义类型转换器 —— 便捷入口
+// ============================================================================
+// cmdparser::registerConverter<T>(parse) / (parse, stringify)
+// 也可直接调用 ArgumentValue::registerConverter<T>(...)。
+template<typename T, typename ParseFn>
+inline void registerConverter(ParseFn&& parse) {
+    ArgumentValue::registerConverter<T>(std::forward<ParseFn>(parse));
+}
+
+template<typename T, typename ParseFn, typename StringifyFn>
+inline void registerConverter(ParseFn&& parse, StringifyFn&& stringify) {
+    ArgumentValue::registerConverter<T>(std::forward<ParseFn>(parse),
+                                        std::forward<StringifyFn>(stringify));
+}
+
+template<typename T>
+inline bool unregisterConverter() { return ArgumentValue::unregisterConverter<T>(); }
+
+template<typename T>
+inline bool hasConverter() { return ArgumentValue::hasConverter<T>(); }
 
 // ============================================================================
 // CommandArgument - 解析后的参数集合
@@ -714,10 +851,9 @@ public:
             );
         }
         
-        // 存储默认值（转为字符串）
-        std::stringstream ss;
-        ss << value;
-        argDef.setDefault(ss.str());
+        // 存储默认值：优先用已注册类型的 stringify，
+        // 这样 defaultValue(Point{...}) 能被对应的 parse 正确还原
+        argDef.setDefault(ArgumentValue::toStringOf(value));
         
         return *this;
     }

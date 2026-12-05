@@ -853,6 +853,147 @@ TEST(CommandArgumentTest, StringLiteralValue)
 }
 
 // ============================================================================
+// Custom Converter Registration Tests
+// ============================================================================
+struct Point
+{
+    int x;
+    int y;
+    bool operator==(const Point& o) const { return x == o.x && y == o.y; }
+};
+
+// 自定义类型：命令行格式为 "(x,y)"
+static Point parsePoint(const std::string& s)
+{
+    int x = 0, y = 0;
+    char open = 0, comma = 0, close = 0;
+    std::stringstream ss(s);
+    if (!(ss >> open >> x >> comma >> y >> close) ||
+        open != '(' || comma != ',' || close != ')') {
+        throw std::invalid_argument("Invalid Point: " + s);
+    }
+    return Point{x, y};
+}
+
+static std::string pointToString(const Point& p)
+{
+    return "(" + std::to_string(p.x) + "," + std::to_string(p.y) + ")";
+}
+
+class CustomConverterTest : public ::testing::Test
+{
+protected:
+    void SetUp() override
+    {
+        cmdparser::registerConverter<Point>(parsePoint, pointToString);
+    }
+    void TearDown() override
+    {
+        cmdparser::unregisterConverter<Point>();
+    }
+};
+
+TEST_F(CustomConverterTest, RegisterAndQuery)
+{
+    EXPECT_TRUE(cmdparser::hasConverter<Point>());
+    EXPECT_TRUE(cmdparser::hasConverter<int>());   // 内建类型仍在注册表中
+    EXPECT_FALSE(cmdparser::hasConverter<double*>());
+}
+
+TEST_F(CustomConverterTest, ParseFromString)
+{
+    ArgumentValue av(std::string("(3,4)"), typeid(Point));
+
+    EXPECT_FALSE(av.isLazy());
+    EXPECT_EQ(av.type(), std::type_index(typeid(Point)));
+    EXPECT_EQ(av.as<Point>(), (Point{3, 4}));
+    EXPECT_EQ(av.toString(), "(3,4)");
+}
+
+TEST_F(CustomConverterTest, ParserIntegration)
+{
+    CommandParser parser("custom");
+    Point captured{0, 0};
+    parser.registerCommand("draw")
+        .argument<Point>("--point")
+        .execute([&captured](CommandArgument& args) -> bool {
+            captured = args.get<Point>("--point");
+            return true;
+        });
+
+    EXPECT_TRUE(parser.parse("draw --point (1,2)"));
+    EXPECT_EQ(captured, (Point{1, 2}));
+}
+
+TEST_F(CustomConverterTest, PositionalIntegration)
+{
+    CommandParser parser("custom");
+    Point captured{0, 0};
+    parser.registerCommand("draw")
+        .positional<Point>("point")
+        .execute([&captured](CommandArgument& args) -> bool {
+            captured = args.getPositional<Point>(0);
+            return true;
+        });
+
+    EXPECT_TRUE(parser.parse("draw (8,9)"));
+    EXPECT_EQ(captured, (Point{8, 9}));
+}
+
+TEST_F(CustomConverterTest, DefaultValueRoundTrip)
+{
+    CommandParser parser("custom");
+    Point captured{-1, -1};
+    parser.registerCommand("draw")
+        .argumentOptional<Point>("--origin").defaultValue(Point{0, 0})
+        .execute([&captured](CommandArgument& args) -> bool {
+            captured = args.get<Point>("--origin");
+            return true;
+        });
+
+    // defaultValue 用注册的 stringify 序列化，解析时再由注册的 parse 还原
+    EXPECT_TRUE(parser.parse("draw"));
+    EXPECT_EQ(captured, (Point{0, 0}));
+}
+
+TEST_F(CustomConverterTest, CustomStringifyForDirectValues)
+{
+    // 直接 set() 存入的值，toString()/dump() 也应使用注册的 stringify
+    ArgumentValue av(Point{5, 6});
+    EXPECT_EQ(av.as<Point>(), (Point{5, 6}));
+    EXPECT_EQ(av.toString(), "(5,6)");
+}
+
+TEST_F(CustomConverterTest, ClassLevelRegistrationApi)
+{
+    EXPECT_TRUE(ArgumentValue::hasConverter<Point>());
+    ArgumentValue::registerConverter<Point>(parsePoint, pointToString);
+    EXPECT_TRUE(ArgumentValue::hasConverter<Point>());
+}
+
+TEST_F(CustomConverterTest, DefaultStringifyFallback)
+{
+    struct NoStream { int v; };   // 不可流输出，且只注册 parse
+    cmdparser::registerConverter<NoStream>(
+        [](const std::string& s) { return NoStream{std::stoi(s)}; });
+
+    ArgumentValue av(std::string("7"), typeid(NoStream));
+    EXPECT_EQ(av.as<NoStream>().v, 7);
+    EXPECT_EQ(av.toString().substr(0, 1), "<");
+
+    cmdparser::unregisterConverter<NoStream>();
+}
+
+TEST_F(CustomConverterTest, UnregisterDisablesConversion)
+{
+    EXPECT_TRUE(cmdparser::unregisterConverter<Point>());
+    EXPECT_FALSE(cmdparser::hasConverter<Point>());
+
+    ArgumentValue av(std::string("(1,2)"), typeid(Point));
+    EXPECT_THROW(av.as<Point>(), exceptions::ArgumentTypeMismatch);
+}
+
+// ============================================================================
 // Integration Tests
 // ============================================================================
 
