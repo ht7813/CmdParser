@@ -21,6 +21,7 @@ A lightweight C++ CLI command parser library supporting subcommands, positional 
 - **Subcommand support** - Register nested commands like `git commit`, `git push`
 - **Multiple argument types** - Positional arguments, optional arguments, and boolean flags
 - **Type-safe retrieval** - Get arguments with automatic type conversion
+- **Custom type converters** - Register converters for user-defined types ✨ NEW in v2
 - **Alias support** - Create command aliases (e.g., `ci` → `commit`)
 - **Parameter aliases** - Create aliases for arguments (e.g., `-m` → `--message`) ✨ NEW in v2
 - **POSIX `--` support** - Stop parsing options, treat rest as positional arguments ✨ NEW in v2
@@ -212,15 +213,65 @@ bool result = parser.parse("commit -m \"Fix bug\" main.cpp");
 
 ## Argument Types
 
-The library uses type erasure internally and supports these common types:
+The library stores values in `std::any` and ships converters for these common types:
 
 | Type | Usage | Description |
 |------|-------|-------------|
 | `std::string` | `.argument<std::string>("-n")` | String values |
-| `int` | `.argument<int>("--port")` | Integer values |
+| `int`, `long`, `long long`, unsigned variants, `float`, `double`, `long double`, `size_t` | `.argument<int>("--port")` | Numeric values |
 | `bool` | `.flag("-v")` | Boolean flags |
 
 Type conversion is performed when calling `args.get<T>()`.
+
+## Custom Type Converters
+
+Register a converter for your own type and it works everywhere a built-in type
+does — `.argument<T>()`, `.positional<T>()`, `.defaultValue()` and `args.get<T>()`:
+
+```cpp
+#include "cmdparser.hpp"
+
+struct Point { int x, y; };
+
+Point parsePoint(const std::string& s) { /* parse "(x,y)" */ }
+std::string pointToString(const Point& p) { /* -> "(x,y)" */ }
+
+int main(int argc, char** argv) {
+    // Register before any parse() call. The stringify callback is optional:
+    // by default operator<< is used, or "<type>" if the type is not streamable.
+    cmdparser::registerConverter<Point>(parsePoint, pointToString);
+
+    cmdparser::CommandParser parser("app");
+    parser.registerCommand("draw")
+        .argument<Point>("--point")
+        .argumentOptional<Point>("--origin").defaultValue(Point{0, 0})
+        .execute([](cmdparser::CommandArgument& args) {
+            Point p = args.get<Point>("--point");
+            return true;
+        });
+    return parser.parse(argc, argv) ? 0 : 1;
+}
+```
+
+API (also available as `ArgumentValue::registerConverter<T>`):
+
+| Function | Description |
+|---|---|
+| `registerConverter<T>(parse)` | Register `T parse(const std::string&)`; uses `operator<<` for output |
+| `registerConverter<T>(parse, stringify)` | Also supply `std::string stringify(const T&)` |
+| `unregisterConverter<T>()` | Remove the converter; returns `true` if one existed |
+| `hasConverter<T>()` | Check whether a converter is registered |
+
+Notes:
+
+- Registration is global and should be done **before** any `parse()` call.
+- Registering an existing type (including a built-in one) overrides it.
+- `parse` should return `T` and may throw; exceptions propagate to the caller.
+- Callbacks must be copyable (`std::function` is used internally), and `T` must be
+  copy-constructible so it can be stored in `std::any`.
+- `.defaultValue()` serializes with the registered `stringify`, so it round-trips
+  through the registered `parse` — make sure the two formats agree.
+- See [examples/4-custom.cpp](examples/4-custom.cpp) for a complete example.
 
 ## Exception Handling
 

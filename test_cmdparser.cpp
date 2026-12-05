@@ -723,6 +723,84 @@ TEST(ArgumentValueTest, TypeQuery)
     EXPECT_EQ(strAv.type(), std::type_index(typeid(std::string)));
 }
 
+// ----------------------------------------------------------------------------
+// 以下为基于 std::any 后的新增能力（旧实现不支持拷贝 / 自定义类型）
+// ----------------------------------------------------------------------------
+
+TEST(ArgumentValueTest, CopyConstruction)
+{
+    ArgumentValue original(std::string("copy_me"));
+    ArgumentValue copy(original);
+
+    EXPECT_EQ(copy.as<std::string>(), "copy_me");
+    EXPECT_EQ(original.as<std::string>(), "copy_me");  // 深拷贝，源对象仍有效
+    EXPECT_EQ(copy.toString(), "copy_me");
+}
+
+TEST(ArgumentValueTest, CopyAssignment)
+{
+    ArgumentValue a(42);
+    ArgumentValue b(std::string("old"));
+    b = a;  // 旧实现中拷贝赋值被 = delete
+
+    EXPECT_EQ(b.type(), std::type_index(typeid(int)));
+    EXPECT_EQ(b.as<int>(), 42);
+    EXPECT_EQ(a.as<int>(), 42);
+}
+
+TEST(ArgumentValueTest, StringLiteral)
+{
+    ArgumentValue av("hello");
+    EXPECT_EQ(av.type(), std::type_index(typeid(std::string)));
+    EXPECT_EQ(av.as<std::string>(), "hello");
+}
+
+TEST(ArgumentValueTest, SetTargetType)
+{
+    ArgumentValue av(std::string("123"));
+    av.setTargetType(typeid(int));
+
+    EXPECT_FALSE(av.isLazy());
+    EXPECT_EQ(av.type(), std::type_index(typeid(int)));
+    EXPECT_EQ(av.as<int>(), 123);
+}
+
+TEST(ArgumentValueTest, BoolConversion)
+{
+    ArgumentValue t(std::string("TRUE"), typeid(bool));
+    ArgumentValue f(std::string("off"), typeid(bool));
+    EXPECT_TRUE(t.as<bool>());
+    EXPECT_FALSE(f.as<bool>());
+}
+
+TEST(ArgumentValueTest, UnsupportedTargetTypeThrows)
+{
+    // 没有注册转换器的目标类型：应抛出类型异常，而不是解引用空指针
+    ArgumentValue av(std::string("1"), typeid(short));
+    EXPECT_THROW(av.as<short>(), exceptions::ArgumentTypeMismatch);
+}
+
+// 可拷贝且支持 operator<< 的自定义类型可以直接存进 std::any
+struct StreamableValue
+{
+    int v;
+};
+static std::ostream& operator<<(std::ostream& os, const StreamableValue& s)
+{
+    return os << "StreamableValue(" << s.v << ")";
+}
+
+TEST(ArgumentValueTest, ArbitraryTypeViaStdAny)
+{
+    ArgumentValue av(StreamableValue{7});
+    EXPECT_EQ(av.type(), std::type_index(typeid(StreamableValue)));
+    EXPECT_EQ(av.as<StreamableValue>().v, 7);
+    EXPECT_EQ(av.toString(), "StreamableValue(7)");
+
+    ArgumentValue copy = av;  // std::any 深拷贝自定义类型
+    EXPECT_EQ(copy.as<StreamableValue>().v, 7);
+}
+
 // ============================================================================
 // CommandArgument Tests
 // ============================================================================
@@ -755,6 +833,164 @@ TEST(CommandArgumentTest, GetArgumentNames)
 
     auto names = args.getArgumentNames();
     EXPECT_EQ(names.size(), 2);
+}
+
+TEST(CommandArgumentTest, SetWithConstArgumentValue)
+{
+    CommandArgument args;
+    const ArgumentValue av(99);
+    args.set("n", av);  // 旧实现会在这里抛 "Copy not supported, use move instead"
+
+    EXPECT_TRUE(args.has("n"));
+    EXPECT_EQ(args.get<int>("n"), 99);
+}
+
+TEST(CommandArgumentTest, StringLiteralValue)
+{
+    CommandArgument args;
+    args.set("s", "literal");
+    EXPECT_EQ(args.get<std::string>("s"), "literal");
+}
+
+// ============================================================================
+// Custom Converter Registration Tests
+// ============================================================================
+struct Point
+{
+    int x;
+    int y;
+    bool operator==(const Point& o) const { return x == o.x && y == o.y; }
+};
+
+// 自定义类型：命令行格式为 "(x,y)"
+static Point parsePoint(const std::string& s)
+{
+    int x = 0, y = 0;
+    char open = 0, comma = 0, close = 0;
+    std::stringstream ss(s);
+    if (!(ss >> open >> x >> comma >> y >> close) ||
+        open != '(' || comma != ',' || close != ')') {
+        throw std::invalid_argument("Invalid Point: " + s);
+    }
+    return Point{x, y};
+}
+
+static std::string pointToString(const Point& p)
+{
+    return "(" + std::to_string(p.x) + "," + std::to_string(p.y) + ")";
+}
+
+class CustomConverterTest : public ::testing::Test
+{
+protected:
+    void SetUp() override
+    {
+        cmdparser::registerConverter<Point>(parsePoint, pointToString);
+    }
+    void TearDown() override
+    {
+        cmdparser::unregisterConverter<Point>();
+    }
+};
+
+TEST_F(CustomConverterTest, RegisterAndQuery)
+{
+    EXPECT_TRUE(cmdparser::hasConverter<Point>());
+    EXPECT_TRUE(cmdparser::hasConverter<int>());   // 内建类型仍在注册表中
+    EXPECT_FALSE(cmdparser::hasConverter<double*>());
+}
+
+TEST_F(CustomConverterTest, ParseFromString)
+{
+    ArgumentValue av(std::string("(3,4)"), typeid(Point));
+
+    EXPECT_FALSE(av.isLazy());
+    EXPECT_EQ(av.type(), std::type_index(typeid(Point)));
+    EXPECT_EQ(av.as<Point>(), (Point{3, 4}));
+    EXPECT_EQ(av.toString(), "(3,4)");
+}
+
+TEST_F(CustomConverterTest, ParserIntegration)
+{
+    CommandParser parser("custom");
+    Point captured{0, 0};
+    parser.registerCommand("draw")
+        .argument<Point>("--point")
+        .execute([&captured](CommandArgument& args) -> bool {
+            captured = args.get<Point>("--point");
+            return true;
+        });
+
+    EXPECT_TRUE(parser.parse("draw --point (1,2)"));
+    EXPECT_EQ(captured, (Point{1, 2}));
+}
+
+TEST_F(CustomConverterTest, PositionalIntegration)
+{
+    CommandParser parser("custom");
+    Point captured{0, 0};
+    parser.registerCommand("draw")
+        .positional<Point>("point")
+        .execute([&captured](CommandArgument& args) -> bool {
+            captured = args.getPositional<Point>(0);
+            return true;
+        });
+
+    EXPECT_TRUE(parser.parse("draw (8,9)"));
+    EXPECT_EQ(captured, (Point{8, 9}));
+}
+
+TEST_F(CustomConverterTest, DefaultValueRoundTrip)
+{
+    CommandParser parser("custom");
+    Point captured{-1, -1};
+    parser.registerCommand("draw")
+        .argumentOptional<Point>("--origin").defaultValue(Point{0, 0})
+        .execute([&captured](CommandArgument& args) -> bool {
+            captured = args.get<Point>("--origin");
+            return true;
+        });
+
+    // defaultValue 用注册的 stringify 序列化，解析时再由注册的 parse 还原
+    EXPECT_TRUE(parser.parse("draw"));
+    EXPECT_EQ(captured, (Point{0, 0}));
+}
+
+TEST_F(CustomConverterTest, CustomStringifyForDirectValues)
+{
+    // 直接 set() 存入的值，toString()/dump() 也应使用注册的 stringify
+    ArgumentValue av(Point{5, 6});
+    EXPECT_EQ(av.as<Point>(), (Point{5, 6}));
+    EXPECT_EQ(av.toString(), "(5,6)");
+}
+
+TEST_F(CustomConverterTest, ClassLevelRegistrationApi)
+{
+    EXPECT_TRUE(ArgumentValue::hasConverter<Point>());
+    ArgumentValue::registerConverter<Point>(parsePoint, pointToString);
+    EXPECT_TRUE(ArgumentValue::hasConverter<Point>());
+}
+
+TEST_F(CustomConverterTest, DefaultStringifyFallback)
+{
+    struct NoStream { int v; };   // 不可流输出，且只注册 parse
+    cmdparser::registerConverter<NoStream>(
+        [](const std::string& s) { return NoStream{std::stoi(s)}; });
+
+    ArgumentValue av(std::string("7"), typeid(NoStream));
+    EXPECT_EQ(av.as<NoStream>().v, 7);
+    EXPECT_EQ(av.toString().substr(0, 1), "<");
+
+    cmdparser::unregisterConverter<NoStream>();
+}
+
+TEST_F(CustomConverterTest, UnregisterDisablesConversion)
+{
+    EXPECT_TRUE(cmdparser::unregisterConverter<Point>());
+    EXPECT_FALSE(cmdparser::hasConverter<Point>());
+
+    ArgumentValue av(std::string("(1,2)"), typeid(Point));
+    EXPECT_THROW(av.as<Point>(), exceptions::ArgumentTypeMismatch);
 }
 
 // ============================================================================
