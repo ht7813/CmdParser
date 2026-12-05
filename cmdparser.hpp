@@ -4,9 +4,13 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
+#include <any>
+#include <cstdio>
 #include <stdexcept>
 #include <typeinfo>
 #include <typeindex>
+#include <type_traits>
+#include <utility>
 #include <vector>
 #include <string>
 #include <unordered_map>
@@ -27,20 +31,9 @@
     #define __CMDPARSER_CPP_STANDARD __cplusplus
 #endif
 
-// ============================================================================
-// Internal Helper Macros
-// ============================================================================
-
-// Internal Define, DO NOT Use in user program
-#define __CMDPARSER_INTERNAL_CONVERTER_ITEM(T) {std::type_index(typeid(T)), convertFromString<T>},
-// Internal Define, DO NOT Use in user program
-#define __CMDPARSER_INTERNAL_DELETER_TOSTRING_ITEM(T) \
-        else if (type_ == typeid(T)) { \
-            deleter_ = [](void* p) { delete static_cast<T*>(p); }; \
-            toString_ = [](const void* p) { \
-                return std::to_string(*static_cast<const T*>(p)); \
-            }; \
-        }
+#if __CMDPARSER_CPP_STANDARD < 201703L
+    #error "cmdparser.hpp requires C++17 or later (std::any)"
+#endif
 
 // ============================================================================
 // Debug Macros
@@ -199,216 +192,199 @@ struct DefaultValue<std::string> {
 } // namespace type_conversion
 
 // ============================================================================
-// 类型擦除的值存储（用于支持任意类型参数）
+// 类型擦除的值存储（基于 std::any，支持任意类型参数）
 // ============================================================================
 class ArgumentValue {
 private:
-    std::type_index type_;
-    void* data_;
-    std::function<void(void*)> deleter_;
-    std::function<std::string(const void*)> toString_;
-    std::string rawString_;
+    using StringifyFunc = std::string (*)(const std::any&);
+
+    std::type_index type_;           // 声明/目标类型（延迟转换时 any 可能为空）
+    std::any data_;                  // std::any 负责生命周期与深拷贝
+    StringifyFunc toString_ = nullptr;
+    std::string rawString_;          // 延迟转换用的原始字符串
     bool isLazy_ = false;
 
+    // 把 any 中的值转成字符串；具体类型在构造期由模板捕获
     template<typename T>
-    static void* convertFromString(const std::string& str) {
-        return new T(type_conversion::parseValue<T>(str));
+    static std::string stringify(const std::any& data) {
+        const T* p = std::any_cast<T>(&data);
+        if (!p) return "";
+        if constexpr (std::is_same_v<T, std::string>) {
+            return *p;
+        } else {
+            std::stringstream ss;
+            ss << *p;
+            return ss.str();
+        }
     }
 
-    // 类型转换函数表
-    using ConverterFunc = void*(*)(const std::string&);
-    static ConverterFunc getConverter(const std::type_index& type) {
-        static std::unordered_map<std::type_index, ConverterFunc> converters = {
-            __CMDPARSER_INTERNAL_CONVERTER_ITEM(int)
-            __CMDPARSER_INTERNAL_CONVERTER_ITEM(long)
-            __CMDPARSER_INTERNAL_CONVERTER_ITEM(long long)
-            __CMDPARSER_INTERNAL_CONVERTER_ITEM(unsigned int)
-            __CMDPARSER_INTERNAL_CONVERTER_ITEM(unsigned long)
-            __CMDPARSER_INTERNAL_CONVERTER_ITEM(unsigned long long)
-            __CMDPARSER_INTERNAL_CONVERTER_ITEM(float)
-            __CMDPARSER_INTERNAL_CONVERTER_ITEM(double)
-            __CMDPARSER_INTERNAL_CONVERTER_ITEM(long double)
-            __CMDPARSER_INTERNAL_CONVERTER_ITEM(size_t)
-            {std::type_index(typeid(std::string)), [](const std::string& str) -> void* {
-                return new std::string(str);
-            }},
+    // 字符串 -> std::any；所有支持的目标类型都走这里
+    template<typename T>
+    static std::any convertFromString(const std::string& str) {
+        if constexpr (std::is_same_v<T, std::string>) {
+            // 原样保留，避免 stringstream 按空白截断
+            return std::any(str);
+        } else if constexpr (std::is_same_v<T, bool>) {
+            std::string lower = str;
+            std::transform(lower.begin(), lower.end(), lower.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            if (lower == "true" || lower == "1" || lower == "yes" || lower == "on")  return std::any(true);
+            if (lower == "false" || lower == "0" || lower == "no" || lower == "off") return std::any(false);
+            throw exceptions::InvalidCommandSyntax("Failed to convert '" + str + "' to requested type");
+        } else {
+            return std::any(type_conversion::parseValue<T>(str));
+        }
+    }
+
+    struct Converter {
+        std::any (*convert)(const std::string&);
+        StringifyFunc stringify;
+    };
+
+    // 类型表项：把「解析」和「字符串化」打包成一对函数指针
+    template<typename T>
+    static std::pair<std::type_index, Converter> converterItem() {
+        return {std::type_index(typeid(T)), Converter{&convertFromString<T>, &stringify<T>}};
+    }
+
+    static const std::unordered_map<std::type_index, Converter>& converters() {
+        static const std::unordered_map<std::type_index, Converter> table = {
+            converterItem<int>(),
+            converterItem<long>(),
+            converterItem<long long>(),
+            converterItem<unsigned int>(),
+            converterItem<unsigned long>(),
+            converterItem<unsigned long long>(),
+            converterItem<float>(),
+            converterItem<double>(),
+            converterItem<long double>(),
+            converterItem<size_t>(),
+            converterItem<std::string>(),
+            converterItem<bool>(),
         };
-        auto it = converters.find(type);
-        if (it != converters.end()) {
-            return it->second;
-        }
-        return nullptr;
+        return table;
     }
 
-    void setupDeleterAndToString() {
-        if (type_ == typeid(std::string)) {
-            deleter_ = [](void* p) { delete static_cast<std::string*>(p); };
-            toString_ = [](const void* p) {
-                return *static_cast<const std::string*>(p);
-            };
-        }
-        __CMDPARSER_INTERNAL_DELETER_TOSTRING_ITEM(int)
-        __CMDPARSER_INTERNAL_DELETER_TOSTRING_ITEM(long)
-        __CMDPARSER_INTERNAL_DELETER_TOSTRING_ITEM(long long)
-        __CMDPARSER_INTERNAL_DELETER_TOSTRING_ITEM(unsigned int)
-        __CMDPARSER_INTERNAL_DELETER_TOSTRING_ITEM(unsigned long)
-        __CMDPARSER_INTERNAL_DELETER_TOSTRING_ITEM(unsigned long long)
-        __CMDPARSER_INTERNAL_DELETER_TOSTRING_ITEM(float)
-        __CMDPARSER_INTERNAL_DELETER_TOSTRING_ITEM(double)
-        __CMDPARSER_INTERNAL_DELETER_TOSTRING_ITEM(long double)
-        __CMDPARSER_INTERNAL_DELETER_TOSTRING_ITEM(size_t)
+    void clear() {
+        data_.reset();
+        type_ = std::type_index(typeid(void));
+        toString_ = nullptr;
+        rawString_.clear();
+        isLazy_ = false;
     }
 
 public:
     // 默认构造（空值）
-    ArgumentValue() : type_(typeid(void)), data_(nullptr), deleter_(nullptr), toString_(nullptr), isLazy_(false) {}
+    ArgumentValue() : type_(typeid(void)) {}
 
-    template<typename T>
+    // 任意可拷贝、可流输出的类型，直接交给 std::any 保存
+    template<typename T,
+             std::enable_if_t<
+                 !std::is_same_v<std::decay_t<T>, ArgumentValue> &&
+                 !std::is_same_v<std::decay_t<T>, const char*> &&
+                 !std::is_same_v<std::decay_t<T>, char*>, int> = 0>
     explicit ArgumentValue(const T& value)
-        : type_(typeid(T))
-        , data_(new T(value))
-        , deleter_([](void* p) { delete static_cast<T*>(p); })
-        , toString_([](const void* p) { 
-            std::stringstream ss;
-            ss << *static_cast<const T*>(p);
-            return ss.str();
-        })
+        : type_(typeid(std::decay_t<T>))
+        , data_(value)
+        , toString_(&stringify<std::decay_t<T>>)
         , isLazy_(false) {}
-    
+
+    // 字符串字面量 / char* 统一按 std::string 保存
+    explicit ArgumentValue(const char* str) : ArgumentValue(std::string(str)) {}
+    explicit ArgumentValue(char* str) : ArgumentValue(std::string(str)) {}
+
+    // 字符串构造（延迟转换，默认保存为 string）
     explicit ArgumentValue(const std::string& str)
-        : type_(typeid(std::string))  // 默认存储为字符串
-        , data_(new std::string(str))
-        , deleter_([](void* p) { delete static_cast<std::string*>(p); })
-        , toString_([](const void* p) {
-            return *static_cast<const std::string*>(p);
-        })
+        : type_(typeid(std::string))
+        , data_(str)
+        , toString_(&stringify<std::string>)
         , rawString_(str)
         , isLazy_(true) {}
 
-    // 新增：从字符串构造，指定目标类型（立即转换或延迟）
+    // 从字符串构造并指定目标类型
     ArgumentValue(const std::string& str, const std::type_index& targetType)
         : type_(targetType)
-        , data_(nullptr)
-        , deleter_(nullptr)
-        , toString_(nullptr)
         , rawString_(str)
         , isLazy_(true) {
-        // 尝试立即转换
         convertLazy();
     }
 
-    ~ArgumentValue() {
-        if (deleter_ && data_) {
-            deleter_(data_);
-        }
-    }
+    ~ArgumentValue() = default;
 
-    // 拷贝构造（深拷贝）
-    ArgumentValue(const ArgumentValue& other)
-        : type_(other.type_)
-        , data_(nullptr)
-        , deleter_(nullptr)
-        , toString_(other.toString_) {
-        if (other.data_ && other.deleter_) {
-            // 需要根据类型拷贝数据
-            // 由于无法在运行时知道类型，这里简化处理：
-            // 使用 std::any 或者用虚函数，或者这里只支持移动
-            // 更好的做法是使用 std::any（C++17）或 boost::any
-            throw std::runtime_error("Copy not supported, use move instead");
-        }
-    }
+    // std::any 自带深拷贝，无需再手写（旧实现的拷贝构造会直接抛异常）
+    ArgumentValue(const ArgumentValue&) = default;
+    ArgumentValue& operator=(const ArgumentValue&) = default;
 
-    // 移动构造
+    // 移动后显式清空源对象，保证 isEmpty() 行为跨标准库实现一致
     ArgumentValue(ArgumentValue&& other) noexcept
-        : type_(std::move(other.type_))
-        , data_(other.data_)
-        , deleter_(std::move(other.deleter_))
-        , toString_(std::move(other.toString_)) {
-        other.data_ = nullptr;
-        other.deleter_ = nullptr;
-	other.isLazy_ = false;
+        : type_(other.type_)
+        , data_(std::move(other.data_))
+        , toString_(other.toString_)
+        , rawString_(std::move(other.rawString_))
+        , isLazy_(other.isLazy_) {
+        other.clear();
     }
 
-    // 拷贝赋值（删除）
-    ArgumentValue& operator=(const ArgumentValue&) = delete;
-
-    // 移动赋值
     ArgumentValue& operator=(ArgumentValue&& other) noexcept {
         if (this != &other) {
-            // 释放当前资源
-            if (deleter_ && data_) {
-                deleter_(data_);
-            }
-            type_ = std::move(other.type_);
-            data_ = other.data_;
-            deleter_ = std::move(other.deleter_);
-            toString_ = std::move(other.toString_);
-            other.data_ = nullptr;
-            other.deleter_ = nullptr;
-	    other.isLazy_ = false;
+            data_ = std::move(other.data_);
+            type_ = other.type_;
+            toString_ = other.toString_;
+            rawString_ = std::move(other.rawString_);
+            isLazy_ = other.isLazy_;
+            other.clear();
         }
         return *this;
     }
 
     void convertLazy() {
-        if (!isLazy_) {
+        if (!isLazy_) return;
+        // 已转换过的非 string 值，跳过
+        if (data_.has_value() && type_ != std::type_index(typeid(std::string))) return;
+
+        auto it = converters().find(type_);
+        if (it == converters().end()) {
+            // 未知目标类型：保持延迟状态，访问时由 as<T>() 报类型错误
             return;
         }
-
-        // 如果已经转换过了，跳过
-        if (data_ != nullptr && type_ != typeid(std::string)) {
-            return;
-        }
-
-        auto converter = getConverter(type_);
-        if (converter) {
-            // 释放旧的字符串数据
-            if (deleter_ && data_) {
-                deleter_(data_);
-            }
-            // 执行转换
-            data_ = converter(rawString_);
-            // 设置对应的 deleter 和 toString
-            setupDeleterAndToString();
-            isLazy_ = false;
-        }
+        data_ = it->second.convert(rawString_);   // std::any 自动释放旧值
+        toString_ = it->second.stringify;
+        isLazy_ = false;
     }
 
     template<typename T>
     const T& as() const {
-        // 如果是延迟转换，先执行转换（const_cast 用于调用非 const 方法）
         if (isLazy_) {
             const_cast<ArgumentValue*>(this)->convertLazy();
         }
-        if (type_ != typeid(T)) {
+        if (type_ != std::type_index(typeid(T))) {
             throw exceptions::ArgumentTypeMismatch("Cannot cast argument to requested type");
         }
-        return *static_cast<const T*>(data_);
+        const T* p = std::any_cast<T>(&data_);
+        if (!p) {
+            throw exceptions::ArgumentTypeMismatch("Cannot cast argument to requested type");
+        }
+        return *p;
     }
 
     std::string toString() const {
-        if (isLazy_) {
-            return rawString_;
-        }
-        if (toString_ && data_) {
-            return toString_(data_);
-        }
+        if (isLazy_) return rawString_;
+        if (toString_ && data_.has_value()) return toString_(data_);
         return "";
     }
 
     std::type_index type() const { return type_; }
-    bool isEmpty() const { return data_ == nullptr; }
-    bool isLazy() const {return isLazy_; }
+    bool isEmpty() const { return !data_.has_value(); }
+    bool isLazy() const { return isLazy_; }
 
     void setTargetType(const std::type_info& type) {
-	if (isLazy_ && type_ != type) {
-	    type_ = type;
-	    if (data_ && deleter_) {
-		deleter_(data_);
-		data_ = nullptr;
-	    }
-	    convertLazy();
-	}
+        std::type_index target(type);
+        if (isLazy_ && type_ != target) {
+            type_ = target;
+            data_.reset();
+            toString_ = nullptr;
+            convertLazy();
+        }
     }
 };
 
@@ -423,29 +399,23 @@ private:
 public:
     CommandArgument() = default;
 
+    // std::any 让 ArgumentValue 可拷贝，下面两个重载都能正常工作
     void set(const std::string& name, const ArgumentValue& value) {
-        // 删除旧值，插入新值
-        args_.erase(name);
-        args_.emplace(name, value);  // 这里会调用拷贝构造
-        // 或者用 insert_or_assign (C++17)
-        // args_.insert_or_assign(name, value);
+        args_.insert_or_assign(name, value);
     }
 
     // 移动版本
     void set(const std::string& name, ArgumentValue&& value) {
-        args_.erase(name);
-        args_.emplace(name, std::move(value));
+        args_.insert_or_assign(name, std::move(value));
     }
 
     template<typename T>
     void set(const std::string& name, const T& value) {
-        args_.erase(name);
-        args_.emplace(name, ArgumentValue(value));
+        args_.insert_or_assign(name, ArgumentValue(value));
     }
 
     void set(const std::string& name, const std::string& value) {
-        args_.erase(name);
-        args_.emplace(name, ArgumentValue(value));
+        args_.insert_or_assign(name, ArgumentValue(value));
     }
 
 
@@ -466,7 +436,7 @@ public:
     // 获取位置参数
     template<typename T>
     const T& getPositional(size_t index) const {
-        if (index >= positionalArgs_.size() || index < 0) {
+        if (index >= positionalArgs_.size()) {
             throw exceptions::InvalidCommandSyntax("Positional argument index out of range");
         }
         return positionalArgs_[index].as<T>();
@@ -527,8 +497,8 @@ public:
         std::string defaultValue;
         std::string description;
         std::vector<std::string> aliases; // 可选：短选项别名
-	
-	ArgumentDef()
+
+        ArgumentDef()
         : name("")
         , type(typeid(void))
         , isPositional(false)
@@ -634,7 +604,7 @@ public:
 class CommandRegister {
 private:
     std::shared_ptr<Command> cmd_;
-    CommandParser* parser_;
+    [[maybe_unused]] CommandParser* parser_;
     size_t currentArgIndex_ = 0;
 
 public:
@@ -889,11 +859,8 @@ private:
                         }
 
                         if (i + 1 < tokens.size() && !tokens[i + 1].empty()) {
-                            if (shortArgDef->type == typeid(int)) {
-                                args.set(shortArgDef->name, std::stoi(tokens[i + 1]));
-                            } else {
-                                args.set(shortArgDef->name, ArgumentValue(tokens[i + 1]));
-                            }
+                            // 与 -uVALUE 分支保持一致：按声明类型转换
+                            args.set(shortArgDef->name, ArgumentValue(tokens[i + 1], shortArgDef->type));
                             i++;
                         } else if (!shortArgDef->isOptional) {
                             throw exceptions::MissingRequiredArgument(shortArgDef->name);
@@ -969,7 +936,7 @@ private:
 
         // 3. 检查多余的 token（没有变长参数时）
         if (!hasVariadic && positionalIndex < queuePositionals.size()) {
-            CMDPARSER_DEBUG_PRINT("positionalIndex: %d, queuePositionals size: %d\n", positionalIndex, queuePositionals.size());
+            CMDPARSER_DEBUG_PRINT("positionalIndex: %zu, queuePositionals size: %zu\n", positionalIndex, queuePositionals.size());
             std::string rawData;
             for (const auto& data : queuePositionals) {
                 rawData += data;

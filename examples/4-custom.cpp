@@ -2,9 +2,11 @@
 // Example 4: Custom Type Conversion
 // ============================================================================
 //
-// Note: CmdParser v2 uses type erasure for argument storage.
-// Custom types are not directly supported due to technical limitations.
-// Instead, use std::string and convert manually.
+// Note: CmdParser v2 stores argument values in std::any, so any copyable
+// type can be stored via CommandArgument::set() (it needs operator<< for
+// toString()/dump()). But converting a CLI string into a custom type is not
+// registered in the built-in converter table, so declare the argument as
+// std::string and convert manually.
 //
 // ============================================================================
 #include "cmdparser.hpp"
