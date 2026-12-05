@@ -24,6 +24,19 @@
 #include <cctype>
 #include <cmath>
 
+// For demangle
+#if defined(__GNUG__) || (defined(__clang__) && defined(__has_include))
+#  if defined(__has_include)
+#    if __has_include(<cxxabi.h>)
+#      include <cxxabi.h>
+#      define __CMDPARSER_HAS_CXA_DEMANGLE 1
+#    endif
+#  else
+#    include <cxxabi.h>
+#    define __CMDPARSER_HAS_CXA_DEMANGLE 1
+#  endif
+#endif
+
 // ============================================================================
 // C++ Standard Detection
 // ============================================================================
@@ -1386,19 +1399,18 @@ public:
         return ss.str();
     }
 
-    // 辅助函数：demangle 类型名（可选）
     std::string demangle(const std::string& mangled) const {
-        if (mangled == "i") return "int";
-        if (mangled == "l") return "long";
-        if (mangled == "x") return "long long";
-        if (mangled == "j") return "unsigned int";
-        if (mangled == "m") return "unsigned long";
-        if (mangled == "y") return "unsigned long long";
-        if (mangled == "f") return "float";
-        if (mangled == "d") return "double";
-        if (mangled == "e") return "long double";
-        if (mangled == "b") return "bool";
-        if (mangled == "NSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE") return "string";
+    #ifdef __CMDPARSER_HAS_CXA_DEMANGLE
+        int status = -1;
+        char* result = abi::__cxa_demangle(mangled.c_str(), nullptr, nullptr, &status);
+        if (status == 0 && result != nullptr) {
+            std::string demangled(result);
+            std::free(result);
+            return demangled;
+        }
+        // 反修饰失败时，确保释放可能分配的内存（status != 0 时 result 通常为 null）
+        if (result) std::free(result);
+    #endif
         return mangled;
     }
 
@@ -1415,3 +1427,7 @@ public:
     }
 };
 } // namespace cmdparser
+
+#undef __CMDPARSER_CPP_STANDARD
+#undef __CMDPARSER_HAS_CXA_DEMANGLE
+#undef CMDPARSER_DEBUG_PRINT
